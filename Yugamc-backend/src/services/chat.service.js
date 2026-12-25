@@ -1,52 +1,51 @@
-const { generativeModel } = require('../config/vertex');
+const { openaiClient } = require('../config/openai');
+const env = require('../config/env');
 const { getSystemPrompt } = require('../prompts/yugamcConcierge.prompt');
 
-let isVertexFailed = false;
-
-const generateResponse = async (message, history, contextLines) => {
+/**
+ * Generates an AI response using OpenAI Chat Completions API.
+ * Falls back gracefully to curated concierge responses when OPENAI_API_KEY is missing.
+ */
+const generateResponse = async (message, history = [], contextLines = '') => {
   const systemPrompt = getSystemPrompt(contextLines);
 
-  // 1. If GEMINI_API_KEY is provided, use Google Generative AI directly (works locally without GCP credentials)
-  if (process.env.GEMINI_API_KEY) {
-    try {
-      const { GoogleGenerativeAI } = require('@google/generative-ai');
-      const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-      const model = genAI.getGenerativeModel({
-        model: process.env.GEMINI_MODEL || 'gemini-1.5-flash',
-        systemInstruction: systemPrompt
-      });
-      const chat = model.startChat({
-        history: (history || []).map(h => ({
-          role: h.role === 'model' ? 'model' : 'user',
-          parts: [{ text: (h.parts && h.parts[0] && h.parts[0].text) || h.content || '' }]
-        }))
-      });
-      const result = await chat.sendMessage(message);
-      return result.response.text();
-    } catch (geminiError) {
-      console.error('[Gemini API Key Error]:', geminiError.message);
-      throw geminiError;
-    }
-  }
-
-  // 2. If Vertex AI previously failed due to auth or is offline, serve instant fallback
-  if (isVertexFailed) {
+  if (!openaiClient) {
+    console.warn('[OpenAI Offline Mode]: OPENAI_API_KEY is missing. Returning concierge fallback.');
     return getConciergeFallback(message);
   }
 
-  // 3. Otherwise try Vertex AI (GCP ADC / Cloud Run default)
+  // Convert incoming history (supports both Gemini-style { role, parts } and OpenAI-style { role, content })
+  const formattedHistory = (Array.isArray(history) ? history : [])
+    .map((h) => {
+      const text = (h.parts && h.parts[0] && h.parts[0].text) || h.content || '';
+      if (!text) return null;
+      const role = h.role === 'model' || h.role === 'assistant' ? 'assistant' : 'user';
+      return { role, content: String(text) };
+    })
+    .filter(Boolean);
+
+  const messages = [
+    { role: 'system', content: systemPrompt },
+    ...formattedHistory,
+    { role: 'user', content: String(message) },
+  ];
+
   try {
-    const chat = generativeModel.startChat({
-      history: history || [],
-      systemInstruction: systemPrompt
+    const completion = await openaiClient.chat.completions.create({
+      model: env.OPENAI_MODEL || 'gpt-4o-mini',
+      messages,
+      temperature: 0.7,
     });
 
-    const result = await chat.sendMessage(message);
-    return result.response.candidates[0].content.parts[0].text;
+    const reply = completion.choices && completion.choices[0] && completion.choices[0].message
+      ? completion.choices[0].message.content
+      : '';
+
+    return reply || getConciergeFallback(message);
   } catch (error) {
-    if (error.message && (error.message.includes('GoogleAuthError') || error.message.includes('invalid_grant') || error.message.includes('authenticate'))) {
-      console.warn('[VertexAI Offline Mode]: GCP auth unavailable. Switching to fast concierge fallback mode.');
-      isVertexFailed = true;
+    console.error('[OpenAI API Error]:', error.message);
+    if (error.status === 401 || (error.message && error.message.toLowerCase().includes('api key'))) {
+      console.warn('[OpenAI Offline Mode]: Invalid API key. Returning concierge fallback.');
       return getConciergeFallback(message);
     }
     throw error;
